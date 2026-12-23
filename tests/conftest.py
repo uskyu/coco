@@ -11,4 +11,6 @@ import tempfile
 # Force-set (not setdefault) to prevent real env vars from leaking into tests
 os.environ["TELEGRAM_BOT_TOKEN"] = "test:0000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 os.environ["ALLOWED_USERS"] = "12345"
+os.environ["ALLOWED_GROUP_IDS"] = ""
+os.environ.pop("COCO_NATIVE_MEDIA", None)
 os.environ["COCO_DIR"] = tempfile.mkdtemp(prefix="coco-test-")

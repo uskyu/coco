@@ -300,6 +300,79 @@ async def test_document_handler_forwards_office_document(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extension, mime, kind", [
+    ("jpg", "image/jpeg", "image"), ("png", "image/png", "image"),
+    ("wav", "audio/wav", "audio"), ("m4a", "audio/mp4", "audio"),
+    ("mp3", "audio/mpeg", "audio"), ("ogg", "audio/ogg", "audio"),
+    ("mp4", "video/mp4", "video"), ("webm", "video/webm", "video"),
+    ("webm", "audio/webm", "audio"),
+])
+async def test_native_document(monkeypatch, tmp_path, extension, mime, kind):
+    from unittest.mock import AsyncMock
+
+    update, telegram_file = _make_document_update(
+        file_name=f"clip.{extension}", mime_type=mime, caption="inspect"
+    )
+    monkeypatch.setenv("COCO_NATIVE_MEDIA", "1")
+    monkeypatch.setattr(bot, "_DOCUMENTS_DIR", tmp_path)
+    monkeypatch.setattr(bot, "is_user_allowed", lambda uid: True)
+    monkeypatch.setattr(bot.config, "is_group_allowed", lambda chat_id: True)
+    owner = bot.TopicOwnership("win", "thread", "", "/tmp")
+    monkeypatch.setattr(bot, "capture_topic_ownership", lambda *args: owner)
+    monkeypatch.setattr(bot.native_media, "supports_audio", lambda binary: True)
+    monkeypatch.setattr(bot.codex_app_server_client, "_resolve_codex_binary", lambda: "codex")
+    forward = AsyncMock()
+    monkeypatch.setattr(bot, "_forward_topic_text_message", forward)
+    await bot.document_handler(update, SimpleNamespace(bot=object(), user_data={}))
+    sent = forward.await_args.kwargs
+    assert sent["attachment_owner"] == owner
+    assert sent["attachment"].kind == kind
+    assert sent["attachment"].path == telegram_file.paths[0]
+    assert "inspect" in sent["text"]
+    if kind != "video":
+        assert sent["attachment"].inputs(sent["text"])[0]["type"] == "local" + kind.title()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_native_voice_no_transcription(monkeypatch, tmp_path, supported):
+    from unittest.mock import AsyncMock
+
+    update, telegram_file = _make_document_update(file_name="voice.ogg", mime_type="audio/ogg")
+    update.message.voice = update.message.document
+    monkeypatch.setenv("COCO_NATIVE_MEDIA", "1")
+    monkeypatch.setattr(bot, "_AUDIO_DIR", tmp_path)
+    monkeypatch.setattr(bot, "is_user_allowed", lambda uid: True)
+    monkeypatch.setattr(bot.session_manager, "set_group_chat_id", lambda *args: None)
+    owner = bot.TopicOwnership("win", "thread", "", "/tmp")
+    monkeypatch.setattr(bot, "capture_topic_ownership", lambda *args: owner)
+    monkeypatch.setattr(bot.native_media, "supports_audio", lambda binary: supported)
+    monkeypatch.setattr(bot.codex_app_server_client, "_resolve_codex_binary", lambda: "codex")
+    monkeypatch.setattr(bot, "transcribe_audio_file", lambda *args: pytest.fail("transcription"))
+    forward, reply = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(bot, "_forward_topic_text_message", forward)
+    monkeypatch.setattr(bot, "safe_reply", reply)
+    await bot.audio_handler(update, SimpleNamespace(bot=object(), user_data={}))
+    if supported:
+        assert forward.await_args.kwargs["attachment"].path == telegram_file.paths[0]
+    else:
+        assert "localAudio" in reply.await_args.args[1]
+        forward.assert_not_called()
+
+
+def test_native_queue_keeps_attachment_on_retry(tmp_path):
+    from coco.handlers import message_queue as queue
+
+    owner = bot.TopicOwnership("win", "thread", "", "/tmp")
+    media = bot.native_media.NativeAttachment("audio", tmp_path / "note.ogg")
+    queue.enqueue_queued_topic_input(71, 72, "listen", -73, 74, topic_ownership=owner, attachment=media)
+    assert queue.pop_queued_topic_input_with_ownership(71, 75, -73) is None
+    item = queue.pop_queued_topic_input_with_ownership(71, 72, -73)
+    queue.prepend_queued_topic_input(71, 72, *item.legacy_tuple(), topic_ownership=owner, attachment=item.attachment)
+    assert queue.pop_queued_topic_input_with_ownership(71, 72, -73).attachment == media
+
+
+@pytest.mark.asyncio
 async def test_document_handler_forwards_image_document(monkeypatch, tmp_path):
     update, tg_file = _make_document_update(
         file_name="image.png",
