@@ -35,7 +35,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ReactionEmoji
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -180,6 +180,7 @@ from .handlers.looper import (
     start_looper,
     stop_looper,
 )
+from . import native_media
 from .handlers.message_queue import (
     capture_topic_ownership,
     cancel_topic_delivery,
@@ -6010,6 +6011,7 @@ async def _dispatch_next_queued_input(
             src_chat_id,
             src_message_id,
             topic_ownership=queued_item.topic_ownership,
+            attachment=queued_item.attachment,
         )
         raise
 
@@ -6062,6 +6064,8 @@ async def _dispatch_next_queued_input(
             text=queued_text,
             force_new_turn=True,
             dispatch_state=dispatch_state,
+            **({"structured_inputs": queued_item.attachment.inputs(queued_text),
+                "topic_ownership": queued_item.topic_ownership} if queued_item.attachment else {}),
         )
     except BaseException as exc:
         active_writer_exception = session_manager.is_codex_active_writer_error(exc)
@@ -6076,6 +6080,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         if isinstance(exc, asyncio.CancelledError):
             raise
@@ -6124,6 +6129,7 @@ async def _dispatch_next_queued_input(
                 src_chat_id,
                 src_message_id,
                 topic_ownership=queued_item.topic_ownership,
+                attachment=queued_item.attachment,
             )
         await sync_queued_topic_dock(
             bot,
@@ -10263,6 +10269,10 @@ def _pick_video_suffix(media: object) -> str:
     return mime_map.get(mime_type, ".mp4")
 
 
+def _document_mime_type(media: object) -> str:
+    return str(getattr(media, "mime_type", "") or "").partition(";")[0].strip().lower()
+
+
 def _pick_document_suffix(media: object) -> str:
     """Infer a useful local file extension for Telegram documents."""
     file_name = str(getattr(media, "file_name", "") or "").strip()
@@ -10274,7 +10284,7 @@ def _pick_document_suffix(media: object) -> str:
         if suffix:
             return suffix
 
-    mime_type = str(getattr(media, "mime_type", "") or "").strip().lower()
+    mime_type = _document_mime_type(media)
     if mime_type == "application/pdf":
         return ".pdf"
     if mime_type in {"application/zip", "application/x-zip-compressed"}:
@@ -10314,6 +10324,24 @@ def _pick_document_suffix(media: object) -> str:
     if mime_type == "video/x-matroska":
         return ".mkv"
     return ".bin"
+
+
+async def _download_telegram_attachment(message, media, file_path: Path) -> bool:
+    """Report expected download failures without exposing URLs or local paths."""
+    try:
+        telegram_file = await media.get_file()
+        await telegram_file.download_to_drive(file_path)
+    except (TelegramError, OSError) as exc:
+        feedback = "❌ Telegram attachment download failed. Please resend the file."
+        if isinstance(exc, TelegramError) and re.search(
+            r"\bfile (?:is )?too (?:big|large)\b", str(exc), re.IGNORECASE
+        ):
+            feedback = "❌ Telegram rejected the download: file too large. Please send a smaller file."
+            if config.telegram_base_url.rstrip("/") == "https://api.telegram.org/bot":
+                feedback += " The Telegram cloud Bot API download limit is 20 MB."
+        await safe_reply(message, feedback)
+        return False
+    return True
 
 
 def _build_document_prompt(*, file_path: Path, caption: str | None) -> str:
@@ -10931,14 +10959,35 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Download the highest-resolution photo
     photo = update.message.photo[-1]
-    tg_file = await photo.get_file()
 
     # Save to the active CoCo runtime dir under images/<timestamp>_<file_unique_id>.jpg
     filename = f"{int(time.time())}_{photo.file_unique_id}.jpg"
     file_path = _IMAGES_DIR / filename
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(update.message, photo, file_path):
+        return
 
     prompt = _pick_image_prompt(update.message.caption)
+
+    if (
+        config.session_provider == "codex"
+        and pending_steer_target is None
+        and (
+            session_manager.is_window_external_turn_active(wid)
+            or queued_topic_input_count(session_user_id, thread_id, chat_id)
+            or _is_queued_topic_drain_active(session_user_id, thread_id, chat_id)
+        )
+    ):
+        await _forward_topic_text_message(
+            message=update.message,
+            context=context,
+            user_id=user.id,
+            thread_id=thread_id,
+            chat_id=chat_id,
+            text=f"[Photo] {prompt}",
+            attachment=native_media.NativeAttachment("image", file_path),
+            attachment_owner=topic_ownership,
+        )
+        return
 
     await update.message.chat.send_action(ChatAction.TYPING)
     clear_status_msg_info(session_user_id, thread_id, chat_id)
@@ -11012,6 +11061,11 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     is_image_document = _is_supported_image_document_suffix(suffix)
     is_audio_document = _is_supported_audio_document_suffix(suffix)
     is_video_document = _is_supported_video_document_suffix(suffix)
+    if suffix == ".webm":
+        mime_type = _document_mime_type(document)
+        is_audio_document = mime_type == "audio/webm"
+        is_video_document = mime_type == "video/webm"
+        is_document = not (is_audio_document or is_video_document)
     if not is_document and not is_archive and not is_image_document and not is_audio_document and not is_video_document:
         await safe_reply(
             message,
@@ -11102,9 +11156,9 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_reply(message, remote_attachment_error)
         return
 
-    tg_file = await document.get_file()
     file_path = _DOCUMENTS_DIR / f"{int(time.time())}_{document.file_unique_id}{suffix}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, document, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
     if dynamic_video.enabled() and is_video_document and (
@@ -11115,6 +11169,13 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
     if is_audio_document:
+        if native_media.audio_enabled() and (
+            suffix != ".webm" or (document.mime_type or "").lower().startswith("audio/")
+        ):
+            await _forward_native_audio(
+                message, context, user.id, thread_id, chat_id, topic_ownership, file_path
+            )
+            return
         prompt_text = _build_document_prompt(file_path=file_path, caption=message.caption)
         await _forward_topic_text_message(
             message=message,
@@ -11141,6 +11202,40 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if is_image_document:
         prompt_text = _pick_image_prompt(message.caption)
+        if (
+            env_alias("COCO_NATIVE_IMAGE_DOCUMENTS") == "1"
+            and suffix in {".jpg", ".jpeg", ".png"}
+            and config.session_provider == "codex"
+            and pending_steer_target is None
+            and thread_id is not None
+            and topic_ownership is not None
+            and topic_ownership.window_id
+            and (topic_ownership.codex_thread_id or topic_ownership.cwd)
+        ):
+            window_id = topic_ownership.window_id
+            if session_manager.get_window_mention_only(window_id) and not _text_mentions_bot_username(
+                message.caption or "", _resolve_bot_username(context)
+            ):
+                return
+            if not is_topic_ownership_current(session_user_id, thread_id, chat_id, topic_ownership):
+                await safe_reply(message, "❌ The topic binding changed before the image could be sent.")
+                return
+            clear_status_msg_info(session_user_id, thread_id, chat_id)
+            asyncio.create_task(
+                _run_photo_bridge_task(
+                    bot=context.bot,
+                    user_id=session_user_id,
+                    thread_id=thread_id,
+                    chat_id=chat_id,
+                    window_id=window_id,
+                    image_path=file_path,
+                    prompt=prompt_text,
+                    topic_ownership=topic_ownership,
+                )
+            )
+            await _set_eyes_reaction(message)
+            return
+
         text_to_send = f"{prompt_text}\n\n(image attached: {file_path})"
         await _forward_topic_text_message(
             message=message,
@@ -11359,9 +11454,9 @@ async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(message, remote_attachment_error)
         return
 
-    tg_file = await video.get_file()
     file_path = _VIDEOS_DIR / f"{int(time.time())}_{video.file_unique_id}{_pick_video_suffix(video)}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, video, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
     if dynamic_video.enabled():
@@ -11406,6 +11501,8 @@ async def _forward_topic_text_message(
     persist_response_mode: bool = True,
     anonymous_fallback: bool = False,
     pending_steer_target: _PendingDashboardSteerTarget | None = None,
+    attachment: native_media.NativeAttachment | None = None,
+    attachment_owner: TopicOwnership | None = None,
 ) -> _TopicTextForwardResult | None:
     """Forward one text prompt through the normal topic/session path.
 
@@ -11466,6 +11563,9 @@ async def _forward_topic_text_message(
             return
 
     if pending_steer_target is not None:
+        if attachment:
+            await safe_reply(message, "❌ Native attachments cannot be redirected.")
+            return
         return await _dispatch_pending_dashboard_steer(
             message=message,
             chat_id=chat_id,
@@ -11646,6 +11746,9 @@ async def _forward_topic_text_message(
         )
         return
 
+    if attachment and attachment_owner != topic_ownership:
+        await safe_reply(message, "❌ Topic changed. Resend the attachment.")
+        return
     if persist_response_mode:
         session_manager.set_topic_response_mode(
             user_id,
@@ -11789,6 +11892,7 @@ async def _forward_topic_text_message(
             source_chat_id,
             message.message_id,
             topic_ownership=topic_ownership,
+            **({"attachment": attachment} if attachment else {}),
         )
         await _set_hourglass_reaction(message)
         await sync_queued_topic_dock(
@@ -11842,6 +11946,7 @@ async def _forward_topic_text_message(
         window_id=wid,
         text=text,
         topic_ownership=topic_ownership,
+        **({"structured_inputs": attachment.inputs(text)} if attachment else {}),
     )
     if not success:
         await asyncio.gather(*ack_tasks, return_exceptions=True)
@@ -11866,6 +11971,7 @@ async def _forward_topic_text_message(
                 source_chat_id,
                 message.message_id,
                 topic_ownership=topic_ownership,
+                **({"attachment": attachment} if attachment else {}),
             )
             await _set_hourglass_reaction(message)
             await sync_queued_topic_dock(
@@ -12094,8 +12200,46 @@ async def _dispatch_coco_control_action(
     await _set_eyes_reaction(message)
 
 
+async def _forward_native_audio(
+    message,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    thread_id: int | None,
+    chat_id: int | None,
+    owner: TopicOwnership | None,
+    path: Path,
+) -> None:
+    if not owner or thread_id in (None, GENERAL_TOPIC_THREAD_ID) or config.session_provider != "codex":
+        await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+        return
+    error = _remote_attachment_ingress_error(owner, attachment_type="audio")
+    if error:
+        await safe_reply(message, error)
+        return
+    if path.suffix.lower() not in {".wav", ".m4a", ".mp3", ".webm", ".ogg"}:
+        await safe_reply(message, "❌ Unsupported native audio format. Send WAV, MP3, M4A, OGG or WebM audio.")
+        return
+    try:
+        supported = await asyncio.to_thread(
+            native_media.supports_audio, codex_app_server_client._resolve_codex_binary()
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, LookupError, TypeError, AttributeError):
+        await safe_reply(message, "❌ Codex audio schema check failed. No transcription used.")
+        return
+    if not supported:
+        await safe_reply(message, "❌ Codex lacks localAudio. Upgrade and restart. No transcription used.")
+        return
+    caption = (getattr(message, "caption", None) or "").strip()
+    await _forward_topic_text_message(
+        message=message, context=context, user_id=user_id, thread_id=thread_id,
+        chat_id=chat_id, text=f"[Audio] {caption or 'Listen to this recording and respond.'}",
+        attachment=native_media.NativeAttachment("audio", path),
+        attachment_owner=owner,
+    )
+
+
 async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle Telegram voice/audio messages with local transcription."""
+    """Handle Telegram voice and audio, with transcription the default."""
     chat = update.effective_chat
     if not _is_chat_allowed(chat):
         if update.message:
@@ -12196,13 +12340,31 @@ async def audio_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 return
             session_manager.set_group_chat_id(control.user_id, thread_id, chat_id)
             audio_session_user_id = control.user_id
+    native_owner = None
+    if native_media.audio_enabled():
+        if pending_steer_target or thread_id in (None, GENERAL_TOPIC_THREAD_ID):
+            await safe_reply(message, "❌ Send audio directly to a bound local Codex topic.")
+            return
+        native_owner = capture_topic_ownership(audio_session_user_id, thread_id, chat_id)
+        if not native_owner:
+            await safe_reply(message, "❌ Bind a local Codex topic before sending audio.")
+            return
+        error = _remote_attachment_ingress_error(native_owner, attachment_type="audio")
+        if error:
+            await safe_reply(message, error)
+            return
     selected_profile = get_default_transcription_profile()
 
-    tg_file = await media.get_file()
     file_path = _AUDIO_DIR / f"{int(time.time())}_{media.file_unique_id}{_pick_audio_suffix(media)}"
-    await tg_file.download_to_drive(file_path)
+    if not await _download_telegram_attachment(message, media, file_path):
+        return
 
     await message.chat.send_action(ChatAction.TYPING)
+    if native_owner:
+        await _forward_native_audio(
+            message, context, user.id, thread_id, chat_id, native_owner, file_path
+        )
+        return
     bootstrap_handle = begin_transcription_bootstrap(profile=selected_profile)
     if bootstrap_handle is not None:
         await safe_reply(

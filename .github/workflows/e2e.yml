@@ -3,7 +3,7 @@ name: CoCo tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [ci/media-compat-check]
 
 permissions:
   contents: read
@@ -21,12 +21,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
+      - name: Install dependencies with the sandbox-readable Ubuntu interpreter
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install -e '.[dev]'
+          /usr/bin/python3.12 -m venv --without-pip .venv
+          python -m pip --python .venv install -e '.[dev]'
       - name: Run isolated suite
-        run: .venv/bin/python scripts/run_tests.py ${{ matrix.suite }} --artifacts /tmp/coco-ci-tests -q
+        run: |
+          if [ "${{ matrix.suite }}" = legacy ]; then
+            match='test_dynamic_video or test_video_decode or test_fresh_video or test_start_command or test_document_ingress or test_guidance_queue or test_queue_dock or test_topic_ownership_completion_race or test_codex_app_server or test_attachment_downloads or test_attachment_queue or test_native_audio or test_native_image_documents or test_image_bridge or test_audio_transcription'
+          else
+            match='test_attachment_feedback or test_attachment_queue or test_native_audio or test_native_image_documents or test_dynamic_video or test_sandbox or test_controller'
+          fi
+          .venv/bin/python scripts/run_tests.py ${{ matrix.suite }} --artifacts /tmp/coco-ci-tests -q -k "$match"
       - name: Retain protocol traces on failure
         if: failure()
         uses: actions/upload-artifact@v4

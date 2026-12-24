@@ -370,6 +370,11 @@ that lineage while narrowing the scope to a Codex-first overlay.
 
 ## What It Actually Does
 
+Photos sent to a local Codex topic behind an external turn or pending queue
+stay attached to their captions. The in-memory queue preserves the attachment
+on pre-dispatch retries and drops stale work when the topic is rebound.
+Idle photos and explicit dashboard steering keep the existing photo bridge.
+
 ### 1. Per-topic app layer
 
 Each Telegram topic can have its own little stack of behavior.
@@ -453,6 +458,15 @@ system.
 No. The safer flow is to create the bot, collect your user/group IDs, run
 `coco init`, and only then add the bot to the approved supergroup.
 
+### Can Codex see images sent as Telegram files?
+
+By default, CoCo sends the caption and a local file path. Set
+`COCO_NATIVE_IMAGE_DOCUMENTS=1` and restart CoCo to send JPG, JPEG, and PNG
+files through the same image bridge as Telegram photos in locally bound Codex
+topics. In mention-only mode, include the bot's @username in the caption.
+Other image formats and pending dashboard steers keep the path-based behavior.
+Remote sessions still reject attachments.
+
 ### Does CoCo work across multiple machines?
 
 Yes. One controller can stay Telegram-facing while agent machines sit behind
@@ -502,6 +516,15 @@ folder, resume, worktree, and unbind flows remain available in named topics.
 Assistant commands like `/clear`, `/compact`, `/cost`, and `/help` are forwarded to Codex.
 
 ## Shell and Agent CLI
+
+Set `COCO_NATIVE_AUDIO=1` and restart to send Telegram voice notes, audio
+and audio documents as Codex `localAudio` in bound local topics. Supported
+formats: WAV, MP3, M4A, OGG and audio WebM. Unlike local transcription, this
+sends the original recording to the configured model provider and keeps the
+download for queued turns. Use a trusted audio-capable provider. CoCo checks
+both turn schemas at first use; restart after upgrading Codex. Unsupported
+inputs fail visibly instead of silently transcribing. Unset to restore the
+default transcription path.
 
 The Telegram slash surface is mirrored by a local CLI so agents and cron jobs
 can inspect or act on the currently bound topic without clicking through
@@ -565,6 +588,17 @@ Current default paths:
 - monitor offsets: `$COCO_DIR/monitor_state.json`
 - node registry: `$COCO_DIR/nodes.json`
 - Codex sessions: `~/.codex/sessions`
+
+If Telegram says an attachment is too large to download, send a smaller file.
+The [cloud Bot API](https://core.telegram.org/bots/api#getfile) has a 20 MB
+download limit even when a video is sent as a document. Compress or trim it
+before resending. A self-hosted Bot API server can have different limits.
+For other download failures, CoCo asks you to resend it without showing the
+download URL or local path. Failed downloads are not forwarded to Codex.
+
+For WebM files sent as documents, CoCo uses Telegram's MIME type:
+`video/webm` gets a video prompt, while `audio/webm` and files with an unknown
+or missing MIME type keep the document prompt.
 
 ## Admin
 
