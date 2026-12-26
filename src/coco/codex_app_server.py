@@ -55,6 +55,7 @@ SAFE_TIMEOUT_RECYCLE_METHODS = frozenset(
         "model/list",
         "thread/goal/get",
         "thread/list",
+        "thread/loaded/list",
         "thread/read",
     }
 )
@@ -2305,8 +2306,8 @@ class CodexAppServerClient:
             if reset_sequence != reset_sequence_before_start:
                 return False
             await self.request(
-                "account/rateLimits/read",
-                {},
+                "thread/loaded/list",
+                {"limit": 1},
                 timeout=bounded_timeout,
                 retry_safe_timeout=False,
             )

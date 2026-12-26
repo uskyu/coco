@@ -47,9 +47,11 @@ from . import autoresearch, personality
 from . import quota_monitor, reset_credit_monitor, resource_monitor
 from .message_queue import get_pending_delivery_topics
 from .message_sender import safe_send
+from .watchdog_card import headline
 from .topic_send import send_text_to_topic as _send_text_to_topic
 from .run_watchdog import (
     clear_run_watch_state,
+    current_card_check,
     get_due_run_checks,
     get_immediate_auto_retry_candidate,
     note_auto_retry_attempt,
@@ -58,6 +60,7 @@ from .run_watchdog import (
     note_transport_reset_uncertainty,
     prune_run_watch_topics,
     rearm_run_watch_checkpoint,
+    refresh_run_card,
 )
 
 logger = logging.getLogger(__name__)
@@ -465,6 +468,7 @@ async def _emit_due_run_watchdog_checks(
         window_id=window_id,
     )
     if not due_checks:
+        await refresh_run_card(user_id, thread_id, chat_id, window_id)
         return
 
     if chat_id is None:
@@ -627,17 +631,27 @@ async def _emit_due_run_watchdog_checks(
         "transport_recycled",
         "transport_uncertain",
     }
-    sent_message = None
+    delivered = False
     try:
-        sent_message = await safe_send(
-            bot,
-            resolved_chat_id,
-            text,
-            message_thread_id=thread_id,
-        )
+        if latest.card:
+            if not terminal_notice and not current_card_check(latest):
+                return
+            delivered = await latest.card.update(
+                bot, resolved_chat_id, thread_id, display,
+                title=headline(auto_retry_reason, auto_retry_attempted, resend_ok, retry_count, retry_limit),
+                total=latest.total_seconds, waiting=latest.elapsed_seconds, terminal=terminal_notice,
+            )
+            notification_kind = "watchdog_card"
+        else:
+            delivered = await safe_send(
+                bot,
+                resolved_chat_id,
+                text,
+                message_thread_id=thread_id,
+            ) is not None
     finally:
         if terminal_notice:
-            if sent_message is None:
+            if not delivered:
                 rearm_run_watch_checkpoint(
                     user_id,
                     thread_id,
@@ -653,6 +667,7 @@ async def _emit_due_run_watchdog_checks(
                     chat_id=chat_id,
                     window_id=window_id,
                     watch_token=latest.watch_token,
+                    reason="terminal_notice",
                 )
     emit_telemetry(
         "watchdog.check_fired",
@@ -662,6 +677,7 @@ async def _emit_due_run_watchdog_checks(
         checkpoint_seconds=latest.checkpoint_seconds,
         checkpoint_label=checkpoint_label,
         elapsed_seconds=round(latest.elapsed_seconds, 3),
+        total_seconds=round(latest.total_seconds, 3),
         auto_retry_allowed=auto_retry_allowed,
         auto_retry_reason=auto_retry_reason,
         retry_attempted=auto_retry_attempted,

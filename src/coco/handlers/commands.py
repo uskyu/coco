@@ -629,6 +629,7 @@ async def esc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 thread_id,
                 chat_id=chat_id,
                 window_id=wid,
+                reason="stopped",
             )
             suffix = f"; discarded {purged} queued update(s)" if purged else ""
             await _cleanup_esc_ui()

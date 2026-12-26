@@ -3,6 +3,7 @@
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from telegram.error import BadRequest, NetworkError, RetryAfter
@@ -1185,6 +1186,7 @@ async def test_topic_probe_skips_binding_when_chat_resolution_fails(monkeypatch)
 @pytest.mark.asyncio
 async def test_status_poll_loop_skips_only_busy_topic_not_all_user_topics(monkeypatch):
     events: list[str] = []
+    monkeypatch.setattr(status_polling, "_emit_due_codex_account_notifications", AsyncMock())
 
     monkeypatch.setattr(status_polling.config, "session_provider", "codex")
     monkeypatch.setattr(status_polling.config, "runtime_mode", "app_server_only")

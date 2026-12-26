@@ -558,6 +558,15 @@ That gives you:
 
 ## Storage
 
+Set `COCO_WATCHDOG_CARD=1` to replace recurring watchdog messages with a
+quiet, per-run Telegram card. It shows total elapsed time and time since
+the latest assistant activity. A visible card refreshes at most once per
+30 seconds between normal checkpoints. At a checkpoint it moves below newer
+messages in that topic if deletion succeeds; otherwise CoCo edits it in place.
+Completion, cancellation and errors finalize the existing card. Short tasks
+do not create a watchdog card. Tracking is in memory; no existing messages
+are removed retroactively. Unset the variable to restore legacy notifications.
+
 Current default paths:
 
 - config/state: `~/.coco`

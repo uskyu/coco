@@ -2811,7 +2811,7 @@ async def test_health_probe_timeout_is_inconclusive_without_recycling(monkeypatc
 
     with pytest.raises(
         cas.CodexAppServerError,
-        match="Timed out waiting for app-server response: account/rateLimits/read",
+        match="Timed out waiting for app-server response: thread/loaded/list",
     ):
         await client.probe_health(timeout=0.01)
 
@@ -2904,8 +2904,11 @@ async def test_health_probe_does_not_report_cold_start_as_recovery(monkeypatch):
     async def _ensure_started() -> None:
         client._transport_generation = 1
 
-    async def _request(*_args, **_kwargs):
-        return {"rateLimits": {}}
+    async def _request(method, params, **kwargs):
+        assert method == "thread/loaded/list"
+        assert params == {"limit": 1}
+        assert kwargs["retry_safe_timeout"] is False
+        return {"data": [], "nextCursor": None}
 
     monkeypatch.setattr(client, "ensure_started", _ensure_started)
     monkeypatch.setattr(client, "request", _request)

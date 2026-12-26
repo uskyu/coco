@@ -17,7 +17,8 @@ import logging
 import time
 
 from ..telemetry import emit_telemetry
-from ..utils import atomic_write_json, coco_dir
+from ..utils import atomic_write_json, coco_dir, env_alias
+from .watchdog_card import RunCard
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class RunWatchState:
     activity_seen: bool = False
     replay_suppressed_reason: str = ""
     fired_checkpoints: set[int] = field(default_factory=set)
+    card: RunCard | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,8 @@ class RunWatchCheck:
     max_auto_retries: int
     watch_token: int = 0
     chat_id: int | None = None
+    card: RunCard | None = None
+    total_seconds: float = 0
 
 
 @dataclass(frozen=True)
@@ -285,10 +289,14 @@ def _clear_persisted_retry_count(
     _set_persisted_retry_count(topic_key, fingerprint, 0)
 
 
-def _clear_topic_state(topic_key: tuple[int, int, int]) -> None:
+def _clear_topic_state(
+    topic_key: tuple[int, int, int], *, reason: str = "discard", now: float | None = None
+) -> None:
     state = _run_watch_state.pop(topic_key, None)
     if not state:
         return
+    if state.card:
+        state.card.close(reason, time.monotonic() if now is None else now)
     _clear_persisted_retry_count(topic_key, state.pending_fingerprint)
 
 
@@ -324,6 +332,8 @@ def note_run_started(
         old_state = None
     if old_state and old_state.pending_fingerprint != pending_fingerprint:
         _clear_persisted_retry_count(skey, old_state.pending_fingerprint)
+    if old_state and old_state.card:
+        old_state.card.close("discard", ts)
 
     persisted_retries = _get_persisted_retry_count(
         skey,
@@ -338,6 +348,7 @@ def note_run_started(
         pending_fingerprint=pending_fingerprint,
         watch_token=_run_watch_token_sequence,
         retry_count=persisted_retries,
+        card=RunCard(ts) if env_alias("COCO_WATCHDOG_CARD") == "1" else None,
     )
     logger.info(
         "Run watchdog pending-start (user=%d thread=%s window=%s source=%s retries=%d)",
@@ -379,6 +390,8 @@ def note_run_activity(
 
     state.started_at = ts
     state.activity_seen = True
+    if state.card:
+        state.card.title = "🟢 Codex 正在工作"
     state.fired_checkpoints.clear()
     state.retry_count = 0
     state.auto_retry_succeeded = False
@@ -413,8 +426,8 @@ def note_run_completed(
     skey, state = _resolve_state_key(user_id, thread_id, chat_id)
     if not state:
         return
-    _clear_topic_state(skey)
-    elapsed = max(0, ts - state.started_at)
+    _clear_topic_state(skey, reason=reason, now=ts)
+    elapsed = max(0, ts - (state.card.started if state.card else state.started_at))
     logger.info(
         "Run watchdog pending-cleared by completion (user=%d thread=%s window=%s elapsed=%.1fs reason=%s)",
         user_id,
@@ -487,6 +500,7 @@ def clear_run_watch_state(
     chat_id: int | None = None,
     window_id: str | None = None,
     watch_token: int | None = None,
+    reason: str = "discard",
 ) -> bool:
     """Clear one topic's watchdog state when it still matches the caller."""
     skey, state = _resolve_state_key(user_id, thread_id, chat_id)
@@ -496,7 +510,7 @@ def clear_run_watch_state(
         return False
     if watch_token is not None and state.watch_token != watch_token:
         return False
-    _clear_topic_state(skey)
+    _clear_topic_state(skey, reason=reason)
     return True
 
 
@@ -696,6 +710,23 @@ def get_immediate_auto_retry_candidate(
     )
 
 
+async def refresh_run_card(
+    user_id: int, thread_id: int | None, chat_id: int | None, window_id: str
+) -> None:
+    _, state = _resolve_state_key(user_id, thread_id, chat_id)
+    if state and state.card and state.window_id == window_id and not state.replay_suppressed_reason:
+        now = time.monotonic()
+        await state.card.refresh(now, now - state.started_at)
+
+
+def current_card_check(check: RunWatchCheck) -> bool:
+    _, state = _resolve_state_key(check.user_id, check.thread_id, check.chat_id)
+    return bool(
+        state and state.card is check.card and state.watch_token == check.watch_token
+        and check.checkpoint_seconds in state.fired_checkpoints
+    )
+
+
 def get_due_run_checks(
     *,
     user_id: int,
@@ -759,6 +790,8 @@ def get_due_run_checks(
                     max_auto_retries=RUN_MAX_AUTO_RETRIES,
                     watch_token=state.watch_token,
                     chat_id=chat_id,
+                    card=state.card,
+                    total_seconds=max(0.0, ts - state.card.started) if state.card else elapsed,
                 )
             )
             emit_telemetry(

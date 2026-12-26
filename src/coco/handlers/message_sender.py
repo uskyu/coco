@@ -26,7 +26,7 @@ from telegram import Bot, InputMediaPhoto, LinkPreviewOptions, Message
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 from ..markdown_v2 import convert_markdown
-from ..telegram_memory import log_outgoing_edit, log_outgoing_send
+from ..telegram_memory import log_outgoing_edit, log_outgoing_send, observe_message
 from ..telemetry import emit_telemetry
 from ..transcript_parser import TranscriptParser
 
@@ -98,7 +98,10 @@ async def _send_media_with_retry(
     """Retry transient Telegram media upload failures once."""
     for attempt in range(1, _MEDIA_UPLOAD_ATTEMPTS + 1):
         try:
-            return await send()
+            sent = await send()
+            for item in sent if isinstance(sent, (list, tuple)) else (sent,):
+                observe_message(chat_id, thread_id, getattr(item, "message_id", None))
+            return sent
         except (RetryAfter, BadRequest):
             raise
         except TimedOut as exc:
@@ -524,10 +527,11 @@ async def send_voice(
     **kwargs: Any,
 ) -> None:
     """Send one voice note to chat with audio/document fallback."""
+    thread_id = _thread_id_from_kwargs(kwargs)
     _omit_general_topic_for_telegram(kwargs)
     extension = _VOICE_EXTENSION_BY_MEDIA_TYPE.get(media_type.lower(), ".bin")
     try:
-        await bot.send_voice(
+        sent = await bot.send_voice(
             chat_id=chat_id,
             voice=io.BytesIO(raw_bytes),
             filename=f"voice{extension}",
@@ -540,7 +544,7 @@ async def send_voice(
             raise
         logger.warning("Voice send failed for %d; falling back to audio/document: %s", chat_id, exc)
         try:
-            await bot.send_audio(
+            sent = await bot.send_audio(
                 chat_id=chat_id,
                 audio=io.BytesIO(raw_bytes),
                 filename=f"voice{extension}",
@@ -551,7 +555,7 @@ async def send_voice(
         except Exception as audio_exc:
             logger.warning("Audio fallback failed for %d; falling back to document: %s", chat_id, audio_exc)
             try:
-                await bot.send_document(
+                sent = await bot.send_document(
                     chat_id=chat_id,
                     document=io.BytesIO(raw_bytes),
                     filename=f"voice{extension}",
@@ -562,6 +566,7 @@ async def send_voice(
             except Exception as doc_exc:
                 logger.error("Failed to send voice fallback document to %d: %s", chat_id, doc_exc)
                 raise
+    observe_message(chat_id, thread_id, getattr(sent, "message_id", None))
 
 
 async def safe_reply(message: Message, text: str, **kwargs: Any) -> Message:
